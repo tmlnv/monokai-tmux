@@ -5,8 +5,8 @@
 #<------------------------------------------------------------------------------------------>
 
 # Check if enabled
-ENABLED=$(tmux show-option -gv @monokai-tmux_show_netspeed 2>/dev/null)
-[[ ${ENABLED} -ne 1 ]] && exit 0
+is_netspeed_shown=$(tmux show-option -gqv @monokai-tmux_show_netspeed)
+[[ $is_netspeed_shown == 1 ]] || exit 0
 
 # Imports
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.."
@@ -22,14 +22,14 @@ TIME_DIFF=$(tmux show-option -gv @monokai-tmux_netspeed_refresh 2>/dev/null)
 TIME_DIFF=${TIME_DIFF:-1}
 
 # Icons
-declare -A NET_ICONS
-NET_ICONS[wifi_up]="#[fg=${THEME[foreground]}]\U000f05a9"  # nf-md-wifi
-NET_ICONS[wifi_down]="#[fg=${THEME[red]}]\U000f05aa"       # nf-md-wifi_off
-NET_ICONS[wired_up]="#[fg=${THEME[foreground]}]\U000f0318" # nf-md-lan_connect
-NET_ICONS[wired_down]="#[fg=${THEME[red]}]\U000f0319"      # nf-md-lan_disconnect
-NET_ICONS[traffic_tx]="#[fg=${THEME[bblue]}]\U000f06f6"    # nf-md-upload_network
-NET_ICONS[traffic_rx]="#[fg=${THEME[bgreen]}]\U000f06f4"   # nf-md-download_network
-NET_ICONS[ip]="#[fg=${THEME[foreground]}]\U000f0a5f"       # nf-md-ip
+declare -A NET_GLYPHS
+NET_GLYPHS[wifi_up]=$'\U000f05a9'    # nf-md-wifi
+NET_GLYPHS[wifi_down]=$'\U000f05aa'  # nf-md-wifi_off
+NET_GLYPHS[wired_up]=$'\U000f0318'   # nf-md-lan_connect
+NET_GLYPHS[wired_down]=$'\U000f0319' # nf-md-lan_disconnect
+NET_GLYPHS[traffic_tx]=$'\U000f06f6' # nf-md-upload_network
+NET_GLYPHS[traffic_rx]=$'\U000f06f4' # nf-md-download_network
+NET_GLYPHS[ip]=$'\U000f0a5f'         # nf-md-ip
 
 # Determine interface if not set
 if [[ -z $INTERFACE ]]; then
@@ -39,16 +39,15 @@ if [[ -z $INTERFACE ]]; then
   tmux set-option -g @monokai-tmux_netspeed_iface "$INTERFACE"
 fi
 
-# Echo network speed
-read -r RX1 TX1 < <(get_bytes "$INTERFACE")
-sleep "$TIME_DIFF"
-read -r RX2 TX2 < <(get_bytes "$INTERFACE")
+# Echo network speed. At most one counter read per accepted sample; redraws
+# inside @monokai-tmux_netspeed_refresh reuse the last computed rates.
+REFRESH_MS=$(netspeed_refresh_ms "$TIME_DIFF")
+read -r RX_RATE TX_RATE < <(netspeed_current_rates "$INTERFACE" "$REFRESH_MS")
+RX_RATE=${RX_RATE:-0}
+TX_RATE=${TX_RATE:-0}
 
-RX_DIFF=$((RX2 - RX1))
-TX_DIFF=$((TX2 - TX1))
-
-RX_SPEED="#[fg=${THEME[foreground]}]$(readable_format "$RX_DIFF" "$TIME_DIFF")"
-TX_SPEED="#[fg=${THEME[foreground]}]$(readable_format "$TX_DIFF" "$TIME_DIFF")"
+RX_VALUE=$(readable_format "$RX_RATE" 1)
+TX_VALUE=$(readable_format "$TX_RATE" 1)
 
 # Interface icon
 if [[ ${INTERFACE} == "en0" ]] || [[ -d /sys/class/net/${INTERFACE}/wireless ]]; then
@@ -64,11 +63,24 @@ else
   IFACE_STATUS="down"
 fi
 
-NETWORK_ICON=${NET_ICONS[${IFACE_TYPE}_${IFACE_STATUS}]}
-
-OUTPUT="${RESET}░ ${NET_ICONS[traffic_rx]} $RX_SPEED ${NET_ICONS[traffic_tx]} $TX_SPEED $NETWORK_ICON #[dim]$INTERFACE "
-if [[ ${SHOW_IP} -ne 0 ]] && [[ -n $IPV4_ADDR ]]; then
-  OUTPUT+="${NET_ICONS[ip]} #[dim]$IPV4_ADDR "
+if [[ ${1:-} == flat ]]; then
+  OUTPUT="#[default]#[fg=${THEME[solid_background]},bg=${THEME[cyan]},nobold,noitalics,nounderscore,nodim]"
+  OUTPUT+=" ${NET_GLYPHS[traffic_rx]} $RX_VALUE ${NET_GLYPHS[traffic_tx]} $TX_VALUE"
+  OUTPUT+=" ${NET_GLYPHS[${IFACE_TYPE}_${IFACE_STATUS}]} $INTERFACE "
+  if [[ $SHOW_IP -ne 0 && -n $IPV4_ADDR ]]; then
+    OUTPUT+="${NET_GLYPHS[ip]} $IPV4_ADDR "
+  fi
+  printf '%s\n' "$OUTPUT"
+else
+  interface_color=${THEME[foreground]}
+  if [[ $IFACE_STATUS == down ]]; then
+    interface_color=${THEME[red]}
+  fi
+  OUTPUT="${RESET}░ #[fg=${THEME[bgreen]}]${NET_GLYPHS[traffic_rx]} #[fg=${THEME[foreground]}]$RX_VALUE"
+  OUTPUT+=" #[fg=${THEME[bblue]}]${NET_GLYPHS[traffic_tx]} #[fg=${THEME[foreground]}]$TX_VALUE"
+  OUTPUT+=" #[fg=$interface_color]${NET_GLYPHS[${IFACE_TYPE}_${IFACE_STATUS}]} #[dim]$INTERFACE "
+  if [[ $SHOW_IP -ne 0 && -n $IPV4_ADDR ]]; then
+    OUTPUT+="#[fg=${THEME[foreground]}]${NET_GLYPHS[ip]} $IPV4_ADDR "
+  fi
+  printf '%s\n' "$OUTPUT"
 fi
-
-echo -e "$OUTPUT"

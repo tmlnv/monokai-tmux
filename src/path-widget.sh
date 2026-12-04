@@ -1,26 +1,39 @@
 #!/usr/bin/env bash
 
-# Imports
+is_path_shown=$(tmux show-option -gqv @monokai-tmux_show_path)
+[[ $is_path_shown == 1 && -n ${1:-} ]] || exit 0
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.."
-. "${ROOT_DIR}/lib/coreutils-compat.sh"
+source "$ROOT_DIR/src/themes.sh"
 
-# get value from tmux config
-SHOW_PATH=$(tmux show-option -gv @monokai-tmux_show_path 2>/dev/null)
-PATH_FORMAT=$(tmux show-option -gv @monokai-tmux_path_format 2>/dev/null) # full | relative
-RESET="#[fg=brightwhite,bg=#15161e,nobold,noitalics,nounderscore,nodim]"
-
-# check if not enabled
-if [ "${SHOW_PATH}" != "1" ]; then
-  exit 0
+current_path="$1"
+right_style="${2:-}"
+path_format=$(tmux show-option -gqv @monokai-tmux_path_format)
+if [[ -z $path_format ]]; then
+  path_format=relative
+  if [[ $right_style == flat ]]; then
+    path_format=basename
+  fi
 fi
 
-current_path="${1}"
-default_path_format="relative"
-PATH_FORMAT="${PATH_FORMAT:-$default_path_format}"
+case $path_format in
+basename)
+  if [[ $current_path != / ]]; then
+    current_path="${current_path##*/}"
+  fi
+  ;;
+relative)
+  case $current_path in
+  "$HOME") current_path="~" ;;
+  "$HOME/"*) current_path="~/${current_path#"$HOME/"}" ;;
+  esac
+  ;;
+esac
 
-# check user requested format
-if [[ ${PATH_FORMAT} == "relative" ]]; then
-  current_path="$(echo ${current_path} | sed 's#'"$HOME"'#~#g')"
+# The result is inserted into a tmux status format, not a shell command.
+current_path="${current_path//#/##}"
+if [[ $right_style == flat ]]; then
+  printf '#[default]#[fg=%s,bg=%s]   %s \n' "${THEME[solid_background]}" "${THEME[yellow]}" "$current_path"
+else
+  printf '%s#[fg=%s]░  %s%s \n' "$RESET" "${THEME[blue]}" "$RESET" "$current_path"
 fi
-
-echo "#[fg=blue,bg=default]░  ${RESET}#[bg=default]${current_path} "

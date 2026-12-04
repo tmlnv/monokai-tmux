@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-SELECTED_THEME="$(tmux show-option -gv @monokai-tmux_theme)"
-TRANSPARENT_THEME="$(tmux show-option -gv @monokai-tmux_transparent)"
+SELECTED_THEME="$(tmux show-option -gqv @monokai-tmux_theme)"
+TRANSPARENT_THEME="$(tmux show-option -gqv @monokai-tmux_transparent)"
 
 case $SELECTED_THEME in
 "spectrum")
@@ -77,6 +77,8 @@ case $SELECTED_THEME in
   )
   ;;
 esac
+
+THEME["solid_background"]="${THEME[background]}"
 
 # Override background with "default" if transparent theme is enabled
 if [ "${TRANSPARENT_THEME}" == 1 ]; then

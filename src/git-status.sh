@@ -1,24 +1,105 @@
 #!/usr/bin/env bash
 
-SHOW_NETSPEED=$(tmux show-option -gv @monokai-tmux_show_git)
-if [ "$SHOW_NETSPEED" == "0" ]; then
+# Git status is enabled by default; only an explicit 0 turns it off.
+is_git_shown="$(tmux show-option -gqv @monokai-tmux_show_git)"
+if [[ $is_git_shown == 0 ]]; then
   exit 0
 fi
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$CURRENT_DIR/../lib/coreutils-compat.sh"
 source "$CURRENT_DIR/themes.sh"
 
-cd "$1" || exit 1
-RESET="#[fg=${THEME[foreground]},bg=${THEME[background]},nobold,noitalics,nounderscore,nodim]"
-BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-STATUS=$(git status --porcelain 2>/dev/null | grep -cE "^(M| M)")
+TARGET_DIR="${1:-.}"
+RIGHT_STYLE="${2:-}"
 
-SYNC_MODE=0
-NEED_PUSH=0
+cd -- "$TARGET_DIR" 2>/dev/null || exit 1
 
-if [[ ${#BRANCH} -gt 25 ]]; then
-  BRANCH="${BRANCH:0:25}…"
+# Render nothing for directories that are not Git worktrees (including bare
+# repositories and missing directories).
+if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]]; then
+  exit 0
+fi
+
+# Never touch the network and never take an optional index lock.
+export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
+
+BRANCH=""
+OID=""
+UPSTREAM=""
+AHEAD=0
+BEHIND=0
+is_detached=0
+is_unborn=0
+CHANGED_FILES=0
+UNTRACKED_FILES=0
+
+while IFS= read -r line; do
+  case "$line" in
+  "# branch.oid "*)
+    OID="${line#\# branch.oid }"
+    [[ $OID == "(initial)" ]] && is_unborn=1
+    ;;
+  "# branch.head "*)
+    branch_head="${line#\# branch.head }"
+    if [[ $branch_head == "(detached)" ]]; then
+      is_detached=1
+    else
+      BRANCH="$branch_head"
+    fi
+    ;;
+  "# branch.upstream "*)
+    UPSTREAM="${line#\# branch.upstream }"
+    ;;
+  "# branch.ab "*)
+    ahead_behind="${line#\# branch.ab }"
+    AHEAD="${ahead_behind%% *}"
+    AHEAD="${AHEAD#+}"
+    BEHIND="${ahead_behind##* }"
+    BEHIND="${BEHIND#-}"
+    ;;
+  "? "*)
+    UNTRACKED_FILES=$((UNTRACKED_FILES + 1))
+    ;;
+  [12u]" "*)
+    xy="${line:2:2}"
+    if [[ ${xy:0:1} != "." || ${xy:1:1} != "." ]]; then
+      CHANGED_FILES=$((CHANGED_FILES + 1))
+    fi
+    ;;
+  esac
+done < <(git status --porcelain=v2 --branch --untracked-files=normal 2>/dev/null)
+
+if [[ $is_detached -eq 1 ]]; then
+  BRANCH="(detached ${OID:0:7})"
+fi
+
+# A worktree always has a branch, even when the branch is unborn. If Git
+# somehow reports neither, stay silent rather than printing a stray icon.
+if [[ -z $BRANCH ]]; then
+  exit 0
+fi
+
+# Truncate only the rendered name; all lookups above use Git's full ref.
+BRANCH_DISPLAY="$BRANCH"
+if [[ ${#BRANCH_DISPLAY} -gt 25 ]]; then
+  BRANCH_DISPLAY="${BRANCH_DISPLAY:0:25}…"
+fi
+# The branch is inserted into a tmux format string, so a literal # must be
+# escaped to keep it from being interpreted as a format.
+BRANCH_DISPLAY="${BRANCH_DISPLAY//#/##}"
+
+INSERTIONS=0
+DELETIONS=0
+if [[ $CHANGED_FILES -gt 0 ]]; then
+  if [[ $is_unborn -eq 1 ]]; then
+    DIFF_STATS="$(git diff --cached --numstat --no-ext-diff --no-textconv 2>/dev/null)"
+  else
+    DIFF_STATS="$(git diff HEAD --numstat --no-ext-diff --no-textconv 2>/dev/null)"
+  fi
+  while IFS=$'\t' read -r added removed _path; do
+    [[ $added =~ ^[0-9]+$ ]] && INSERTIONS=$((INSERTIONS + added))
+    [[ $removed =~ ^[0-9]+$ ]] && DELETIONS=$((DELETIONS + removed))
+  done <<<"$DIFF_STATS"
 fi
 
 STATUS_CHANGED=""
@@ -26,71 +107,55 @@ STATUS_INSERTIONS=""
 STATUS_DELETIONS=""
 STATUS_UNTRACKED=""
 
-if [[ $STATUS -ne 0 ]]; then
-  DIFF_COUNTS=($(git diff --numstat 2>/dev/null | awk 'NF==3 {changed+=1; ins+=$1; del+=$2} END {printf("%d %d %d", changed, ins, del)}'))
-  CHANGED_COUNT=${DIFF_COUNTS[0]}
-  INSERTIONS_COUNT=${DIFF_COUNTS[1]}
-  DELETIONS_COUNT=${DIFF_COUNTS[2]}
-
-  SYNC_MODE=1
+if [[ $CHANGED_FILES -gt 0 ]]; then
+  STATUS_CHANGED="${RESET}#[fg=${THEME[yellow]},bg=${THEME[background]},bold] ${CHANGED_FILES} "
 fi
 
-UNTRACKED_COUNT="$(git ls-files --other --directory --exclude-standard | wc -l | bc)"
-
-if [[ $CHANGED_COUNT -gt 0 ]]; then
-  STATUS_CHANGED="${RESET}#[fg=${THEME[yellow]},bg=${THEME[background]},bold] ${CHANGED_COUNT} "
+if [[ $INSERTIONS -gt 0 ]]; then
+  STATUS_INSERTIONS="${RESET}#[fg=${THEME[green]},bg=${THEME[background]},bold] ${INSERTIONS} "
 fi
 
-if [[ $INSERTIONS_COUNT -gt 0 ]]; then
-  STATUS_INSERTIONS="${RESET}#[fg=${THEME[green]},bg=${THEME[background]},bold] ${INSERTIONS_COUNT} "
+if [[ $DELETIONS -gt 0 ]]; then
+  STATUS_DELETIONS="${RESET}#[fg=${THEME[red]},bg=${THEME[background]},bold] ${DELETIONS} "
 fi
 
-if [[ $DELETIONS_COUNT -gt 0 ]]; then
-  STATUS_DELETIONS="${RESET}#[fg=${THEME[red]},bg=${THEME[background]},bold] ${DELETIONS_COUNT} "
+if [[ $UNTRACKED_FILES -gt 0 ]]; then
+  STATUS_UNTRACKED="${RESET}#[fg=${THEME[black]},bg=${THEME[background]},bold] ${UNTRACKED_FILES} "
 fi
 
-if [[ $UNTRACKED_COUNT -gt 0 ]]; then
-  STATUS_UNTRACKED="${RESET}#[fg=${THEME[black]},bg=${THEME[background]},bold] ${UNTRACKED_COUNT} "
+# Compare against the locally cached upstream ref. No fetch is performed.
+if [[ $CHANGED_FILES -gt 0 || $UNTRACKED_FILES -gt 0 ]]; then
+  SYNC_COLOR="${THEME[bred]}"
+  SYNC_ICON="󱓎"
+elif [[ -n $UPSTREAM && $BEHIND -gt 0 ]]; then
+  SYNC_COLOR="${THEME[magenta]}"
+  SYNC_ICON="󰛀"
+elif [[ -n $UPSTREAM && $AHEAD -gt 0 ]]; then
+  SYNC_COLOR="${THEME[red]}"
+  SYNC_ICON="󰛃"
+else
+  SYNC_COLOR="${THEME[green]}"
+  SYNC_ICON=""
 fi
 
-# Determine repository sync status
-if [[ $SYNC_MODE -eq 0 ]]; then
-  NEED_PUSH=$(git log @{push}.. | wc -l | bc)
-  if [[ $NEED_PUSH -gt 0 ]]; then
-    SYNC_MODE=2
-  else
-    LAST_FETCH=$(stat -c %Y .git/FETCH_HEAD | bc)
-    NOW=$(date +%s | bc)
-
-    # if 5 minutes have passed since the last fetch
-    if [[ $((NOW - LAST_FETCH)) -gt 300 ]]; then
-      git fetch --atomic origin --negotiation-tip=HEAD
-    fi
-
-    # Check if the remote branch is ahead of the local branch
-    REMOTE_DIFF="$(git diff --numstat "${BRANCH}" "origin/${BRANCH}" 2>/dev/null)"
-    if [[ -n $REMOTE_DIFF ]]; then
-      SYNC_MODE=3
-    fi
+if [[ $RIGHT_STYLE == "flat" ]]; then
+  FLAT_BADGE="#[fg=${THEME[solid_background]},bg=${THEME[cyan]},bold] ${SYNC_ICON} "
+  FLAT_BODY="#[fg=${THEME[foreground]},bg=${THEME[black]},nobold]${BRANCH_DISPLAY} "
+  FLAT_STATUS=""
+  if [[ $CHANGED_FILES -gt 0 ]]; then
+    FLAT_STATUS+="#[fg=${THEME[yellow]},bg=${THEME[black]},bold] ${CHANGED_FILES} "
   fi
+  if [[ $INSERTIONS -gt 0 ]]; then
+    FLAT_STATUS+="#[fg=${THEME[green]},bg=${THEME[black]},bold] ${INSERTIONS} "
+  fi
+  if [[ $DELETIONS -gt 0 ]]; then
+    FLAT_STATUS+="#[fg=${THEME[red]},bg=${THEME[black]},bold] ${DELETIONS} "
+  fi
+  if [[ $UNTRACKED_FILES -gt 0 ]]; then
+    FLAT_STATUS+="#[fg=${THEME[bblack]},bg=${THEME[black]},bold] ${UNTRACKED_FILES} "
+  fi
+  printf '#[default]%s%s%s%s\n' "$FLAT_BADGE" "$FLAT_BODY" "$FLAT_STATUS" "$RESET"
+  exit 0
 fi
 
-# Set the status indicator based on the sync mode
-case "$SYNC_MODE" in
-1)
-  REMOTE_STATUS="$RESET#[bg=${THEME[background]},fg=${THEME[bred]},bold]▒ 󱓎"
-  ;;
-2)
-  REMOTE_STATUS="$RESET#[bg=${THEME[background]},fg=${THEME[red]},bold]▒ 󰛃"
-  ;;
-3)
-  REMOTE_STATUS="$RESET#[bg=${THEME[background]},fg=${THEME[magenta]},bold]▒ 󰛀"
-  ;;
-*)
-  REMOTE_STATUS="$RESET#[bg=${THEME[background]},fg=${THEME[green]},bold]▒ "
-  ;;
-esac
-
-if [[ -n $BRANCH ]]; then
-  echo "$REMOTE_STATUS $RESET$BRANCH $STATUS_CHANGED$STATUS_INSERTIONS$STATUS_DELETIONS$STATUS_UNTRACKED"
-fi
+echo "$RESET#[bg=${THEME[background]},fg=${SYNC_COLOR},bold]▒ ${SYNC_ICON} $RESET$BRANCH_DISPLAY $STATUS_CHANGED$STATUS_INSERTIONS$STATUS_DELETIONS$STATUS_UNTRACKED"

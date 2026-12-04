@@ -116,3 +116,169 @@ teardown() {
   [[ $output == "" ]]
   [[ $status == 1 ]]
 }
+
+@test "Test netspeed_refresh_ms keeps fractional seconds" {
+  run netspeed_refresh_ms 1
+  [[ $output == "1000" ]]
+  run netspeed_refresh_ms 0.5
+  [[ $output == "500" ]]
+  run netspeed_refresh_ms 2.5
+  [[ $output == "2500" ]]
+  run netspeed_refresh_ms 0
+  [[ $output == "0" ]]
+  run netspeed_refresh_ms ""
+  [[ $output == "1000" ]]
+  run netspeed_refresh_ms not-a-number
+  [[ $output == "1000" ]]
+}
+
+@test "Test netspeed samples once per interval and reuses cached rates" {
+  local tmp="${BATS_TEST_TMPDIR:-$(mktemp -d)}"
+  local calls
+  mkdir -p "$tmp"
+  calls="$tmp/calls"
+  : > "$calls"
+  export TEST_STATE_DIR="$tmp/server-a"
+  mkdir -p "$TEST_STATE_DIR"
+
+  # Deterministic counters and clock; no network or sleep. The state
+  # functions stand in for server-local tmux user options.
+  get_bytes() {
+    printf 'call\n' >> "$calls"
+    printf '%s %s\n' "$TEST_RX" "$TEST_TX"
+  }
+  netspeed_now_ms() {
+    printf '%s\n' "$TEST_NOW"
+  }
+  netspeed_state_get() {
+    local file="$TEST_STATE_DIR/${1//[^A-Za-z0-9_]/_}"
+    cat "$file" 2>/dev/null || true
+  }
+  netspeed_state_set() {
+    local file="$TEST_STATE_DIR/${1//[^A-Za-z0-9_]/_}"
+    printf '%s\n' "$2" > "$file"
+  }
+
+  # First sample is a baseline and reports no measured rate.
+  TEST_NOW=100000
+  TEST_RX=1000
+  TEST_TX=500
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "0 0" ]]
+  [[ $(grep -c '^' "$calls") -eq 1 ]]
+
+  # Another interface on the same server has its own baseline.
+  run netspeed_current_rates eth0_1 1000
+  [[ $output == "0 0" ]]
+  [[ $(grep -c '^' "$calls") -eq 2 ]]
+
+  # A full interval produces a real rate: 1024 bytes over 1 second.
+  TEST_NOW=101000
+  TEST_RX=2024
+  TEST_TX=1524
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 3 ]]
+
+  # eth0_1 is measured against its own counters, not eth0.1's.
+  TEST_RX=5000
+  TEST_TX=5000
+  run netspeed_current_rates eth0_1 1000
+  [[ $output == "4000 4500" ]]
+  [[ $(grep -c '^' "$calls") -eq 4 ]]
+
+  # Redraw before the minimum interval reuses the cached rate.
+  TEST_NOW=101500
+  TEST_RX=999999
+  TEST_TX=999999
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 4 ]]
+
+  # The same timestamp is not a new sample either.
+  TEST_NOW=101000
+  TEST_RX=888888
+  TEST_TX=888888
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 4 ]]
+
+  # A counter reset reports zero and becomes the next baseline.
+  TEST_NOW=103000
+  TEST_RX=1000
+  TEST_TX=1524
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "0 0" ]]
+  [[ $(grep -c '^' "$calls") -eq 5 ]]
+
+  TEST_NOW=104000
+  TEST_RX=2024
+  TEST_TX=2548
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 6 ]]
+
+  # A different tmux server has different options and starts fresh.
+  export TEST_STATE_DIR="$tmp/server-b"
+  mkdir -p "$TEST_STATE_DIR"
+  TEST_NOW=105000
+  TEST_RX=999999
+  TEST_TX=999999
+  run netspeed_current_rates eth0.1 1000
+  [[ $output == "0 0" ]]
+  [[ $(grep -c '^' "$calls") -eq 7 ]]
+}
+
+@test "Test netspeed backwards clock starts a fresh baseline" {
+  local tmp="${BATS_TEST_TMPDIR:-$(mktemp -d)}"
+  local calls
+  mkdir -p "$tmp"
+  calls="$tmp/calls"
+  : > "$calls"
+  export TEST_STATE_DIR="$tmp/server"
+  mkdir -p "$TEST_STATE_DIR"
+
+  get_bytes() {
+    printf 'call\n' >> "$calls"
+    printf '%s %s\n' "$TEST_RX" "$TEST_TX"
+  }
+  netspeed_now_ms() {
+    printf '%s\n' "$TEST_NOW"
+  }
+  netspeed_state_get() {
+    local file="$TEST_STATE_DIR/${1//[^A-Za-z0-9_]/_}"
+    cat "$file" 2>/dev/null || true
+  }
+  netspeed_state_set() {
+    local file="$TEST_STATE_DIR/${1//[^A-Za-z0-9_]/_}"
+    printf '%s\n' "$2" > "$file"
+  }
+
+  TEST_NOW=200000
+  TEST_RX=1000
+  TEST_TX=1000
+  run netspeed_current_rates eth0 1000
+  [[ $output == "0 0" ]]
+
+  TEST_NOW=201000
+  TEST_RX=2024
+  TEST_TX=2024
+  run netspeed_current_rates eth0 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 2 ]]
+
+  # Clock moved backwards: read once, use as baseline, do not report a spike.
+  TEST_NOW=100000
+  TEST_RX=9000
+  TEST_TX=9000
+  run netspeed_current_rates eth0 1000
+  [[ $output == "0 0" ]]
+  [[ $(grep -c '^' "$calls") -eq 3 ]]
+
+  TEST_NOW=101000
+  TEST_RX=10024
+  TEST_TX=10024
+  run netspeed_current_rates eth0 1000
+  [[ $output == "1024 1024" ]]
+  [[ $(grep -c '^' "$calls") -eq 4 ]]
+}

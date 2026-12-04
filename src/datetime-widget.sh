@@ -11,7 +11,7 @@ if [[ $SHOW_DATETIME == "0" ]]; then
 fi
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source $CURRENT_DIR/themes.sh
+source "$CURRENT_DIR/themes.sh"
 
 # Assign values based on user config
 date_format=$(tmux show-option -gv @monokai-tmux_date_format 2>/dev/null)
